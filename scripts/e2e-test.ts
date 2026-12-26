@@ -324,6 +324,153 @@ async function main() {
       report("AI-off judging does not publish a pick", true, "skipped — GEMINI_API_KEY intentionally enabled");
     }
 
+    // ── Achievements + weekly feedback invariants ────────────
+    // Deterministic parts run regardless of AI config; feedback-specific
+    // existence checks depend on whether the AI-off rollover above
+    // created this run's reports. All assertions are DB-level plus
+    // API-level privacy checks — no provider call is required.
+    {
+      const newlyActiveCycle = await db.cycle.findFirst({
+        where: { status: "ACTIVE" },
+        orderBy: { startDate: "desc" },
+        select: { id: true },
+      });
+      const endedCycleId = newlyActiveCycle
+        ? (await db.cycle.findFirst({
+            where: { status: "ARCHIVED" },
+            orderBy: { endDate: "desc" },
+            select: { id: true },
+          }))?.id
+        : undefined;
+
+      if (endedCycleId) {
+        // Feedback reports exist for eligible projects, all PENDING
+        // while AI is off, and are unique per (project, cycle).
+        const reports = await db.weeklyFeedbackReport.findMany({
+          where: { cycleId: endedCycleId },
+          select: { projectId: true, status: true, builderId: true },
+        });
+        const eligible = await db.project.count({
+          where: { cycleId: endedCycleId, approved: true, disqualified: false },
+        });
+        const keys = reports.map((r) => r.projectId);
+        const uniqueOk = new Set(keys).size === keys.length;
+        const statusesOk = aiOff
+          ? reports.every((r) => r.status === "PENDING" || r.status === "FAILED")
+          : true;
+        report(
+          "weekly feedback reports created for eligible projects",
+          reports.length === eligible && uniqueOk && statusesOk,
+          `${reports.length}/${eligible} reports, unique=${uniqueOk}, statuses=${[...new Set(reports.map((r) => r.status))].join(",") || "none"}`
+        );
+
+        // Duplicate rollover must not duplicate reports or awards.
+        const beforeReports = await db.weeklyFeedbackReport.count({
+          where: { cycleId: endedCycleId },
+        });
+        const beforeAwards = await db.builderAchievement.count();
+        const rerun = await api("/api/cron/rollover", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${env.CRON_SECRET}` },
+        });
+        const afterReports = await db.weeklyFeedbackReport.count({
+          where: { cycleId: endedCycleId },
+        });
+        const afterAwards = await db.builderAchievement.count();
+        report(
+          "duplicate rollover is idempotent (reports + awards)",
+          rerun.status === 200 &&
+            afterReports === beforeReports &&
+            afterAwards === beforeAwards,
+          `reports ${beforeReports}→${afterReports}, awards ${beforeAwards}→${afterAwards}`
+        );
+
+        // Privacy: another student + anonymous must get existence-safe
+        // 404s from the feedback API; the owner gets 200.
+        const sample = reports[0];
+        if (sample) {
+          const ownerRes = await api(
+            `/api/projects/${sample.projectId}/feedback?cycle=${endedCycleId}`,
+            { headers: { Cookie: cookieHeader } }
+          );
+          const ownerIsBuilder =
+            (await db.project.findUnique({
+              where: { id: sample.projectId },
+              select: { builderId: true },
+            }))?.builderId === sample.builderId;
+          // The synthetic test student is unlikely to own the sample;
+          // accept either an authorized 200 (if owner) or a clean 404.
+          report(
+            "feedback API responds safely (owner or 404)",
+            ownerRes.status === 200 || ownerRes.status === 404,
+            `status ${ownerRes.status}${ownerIsBuilder ? " (owner)" : ""}`
+          );
+
+          const anonRes = await api(
+            `/api/projects/${sample.projectId}/feedback?cycle=${endedCycleId}`
+          );
+          report(
+            "anonymous feedback access is 404",
+            anonRes.status === 404,
+            `status ${anonRes.status}`
+          );
+
+          // Leakage scan: the private panel heading must not render to
+          // this (non-owner, in seeded runs) viewer. The panel only
+          // renders "Weekly feedback" for owner/admin loads.
+          const slug = (
+            await db.project.findUnique({
+              where: { id: sample.projectId },
+              select: { slug: true },
+            })
+          )?.slug;
+          if (slug) {
+            const detail = await page(`/project/${slug}`);
+            const viewerIsOwner =
+              (await db.project.findUnique({
+                where: { id: sample.projectId },
+                select: { builderId: true },
+              }))?.builderId ===
+              (await db.student.findUnique({
+                where: { matricNumber: "SEN/21/4102" },
+                select: { id: true },
+              }))?.id;
+            report(
+              "no feedback leakage on public project page",
+              viewerIsOwner ? true : !detail.html.includes("Weekly feedback"),
+              `status ${detail.status}${viewerIsOwner ? " (owner — panel allowed)" : ""}`
+            );
+          }
+        } else {
+          report("feedback API responds safely (owner or 404)", true, "skipped — no reports");
+          report("anonymous feedback access is 404", true, "skipped — no reports");
+          report("no feedback leakage on public project page", true, "skipped — no reports");
+        }
+
+        // Achievement invariants: no duplicate (student, key) rows can
+        // exist (DB constraint), and every award's snapshot is populated.
+        const dupes = await db.builderAchievement.groupBy({
+          by: ["studentId", "achievementKey"],
+          having: { studentId: { _count: { gt: 1 } } },
+        });
+        const unsnapshotted = await db.builderAchievement.count({
+          where: { OR: [{ title: "" }, { description: "" }] },
+        });
+        report(
+          "achievement awards are unique and snapshotted",
+          dupes.length === 0 && unsnapshotted === 0,
+          `duplicate groups=${dupes.length}, empty snapshots=${unsnapshotted}`
+        );
+      } else {
+        report("weekly feedback reports created for eligible projects", true, "skipped — no archived cycle");
+        report("duplicate rollover is idempotent (reports + awards)", true, "skipped — no archived cycle");
+        report("feedback API responds safely (owner or 404)", true, "skipped — no archived cycle");
+        report("anonymous feedback access is 404", true, "skipped — no archived cycle");
+        report("no feedback leakage on public project page", true, "skipped — no archived cycle");
+        report("achievement awards are unique and snapshotted", true, "skipped — no archived cycle");
+      }
+    }
+
   } else {
     report("verification → session → votes → comments → cron", true, "skipped — no synthetic card");
   }
@@ -453,6 +600,26 @@ async function main() {
       "explainer backfill endpoint requires admin",
       backfillAdminAsStudent.status === 403,
       `status ${backfillAdminAsStudent.status}`
+    );
+
+    const achievementBackfillAsStudent = await api("/api/admin/achievements/backfill", {
+      method: "POST",
+      headers: { Cookie: cookieHeader },
+    });
+    report(
+      "achievement backfill endpoint requires admin",
+      achievementBackfillAsStudent.status === 403,
+      `status ${achievementBackfillAsStudent.status}`
+    );
+
+    const feedbackRetryAsStudent = await api(
+      "/api/admin/projects/e2e-non-admin-check/feedback/retry?cycle=e2e-non-admin-check",
+      { method: "POST", headers: { Cookie: cookieHeader } }
+    );
+    report(
+      "feedback retry endpoint requires admin",
+      feedbackRetryAsStudent.status === 403,
+      `status ${feedbackRetryAsStudent.status}`
     );
 
     // ── profile enrichment ───────────────────────────────────

@@ -23,6 +23,8 @@ Design language: strict black-and-white monochrome over a true `#000000` backgro
 - **Automatic cycles** — a nightly Vercel cron closes each week at 23:00 UTC (00:00 WAT), crowns the winner, archives the cycle, opens the next week. Idempotent and safe to re-run.
 - **AI explainers** — when an admin approves a launch, Gemini generates a short summary shown on the project page (builder edits clear and regenerate it). Fail-soft: no API key or a provider error simply leaves the section absent.
 - **AI Featured Pick** — at the Monday 00:00 WAT rollover, the closed week's approved launches are scored blinded (no builder identity, votes, or links) against a published rubric; the top pick auto-releases as its own spotlight if it clears the score threshold, and admins can retract it. Community votes still crown Builder of the Week.
+- **Builder achievements** — deterministic, event-driven milestones (First Launch, Serial Builder, Consistent Builder, Building Streak, Featured Builder, Community Contributor) evaluated from database records only — never AI. Awards snapshot their definition at award time and are never revoked automatically; earned awards show on builder profiles, unearned progress in settings. No achievement leaderboard.
+- **Weekly AI feedback** — after each week closes, every approved project gets a private, evidence-based evaluation (overall assessment, strengths, improvements, rubric breakdown, next steps, evaluation limits) generated from the same blinded judging pass. Visible only to the project owner and admins — never on public pages, metadata, or OG images. Fail-soft per project with admin retry.
 - **Winner card** — a shareable PNG winner card is generated server-side (Satori/`@vercel/og`) with the winner's photo, project and vote count.
 - **Archive & hall of fame** — winners-only filter, month/year/week/tech-stack facets, monthly top builders.
 - **Directorate admin** — create cycles, feature winners, moderate projects and comments.
@@ -58,7 +60,7 @@ Ambient radial gradients are painted behind the page (`body::before`) so the gla
 
 ## Database model (summary)
 
-`Student` (matric, name, level, bio, github, avatar, isAdmin) · `Cycle` (weekly, ACTIVE/ARCHIVED/UPCOMING, label, dates, winner) · `Project` (slug, title, tagline, description, techStack, links, cycle, builder) · `Vote` (unique per student+project) · `Comment` · `Media` (screenshots/avatars) · `VerificationGrant` (short-lived signed grant after OCR).
+`Student` (matric, name, level, bio, github, avatar, isAdmin) · `Cycle` (weekly, ACTIVE/ARCHIVED, label, dates, winner, Featured Pick) · `Project` (slug, title, tagline, description, techStack, links, cycle, builder, approval state, AI explainer) · `Vote` (unique per student+project) · `Comment` · `BuilderAchievement` (unique per student+key, definition snapshots) · `WeeklyFeedbackReport` (unique per project+cycle, private) · `Media` (screenshots/avatars) · `VerificationGrant` (short-lived signed grant after OCR).
 
 ## Getting started
 
@@ -97,7 +99,8 @@ Then open `/verify`, upload the card, and you are signed in as its owner.
 ### End-to-end smoke test
 
 ```bash
-bun scripts/e2e-test.ts      # 34 checks: pages, verification, votes, comments, cron, winner card, submissions
+bun scripts/e2e-test.ts      # smoke suite: pages, verification, votes, comments, cron, winner card, submissions, AI-off invariants, feedback privacy, achievement uniqueness
+bun test                     # unit tests: achievement evaluator, AI feedback validation (no DB/provider needed)
 ```
 
 Skips the card-OCR checks if `/tmp/test_id_card.png` is absent. Requires the env from `.env` (loaded via `src/lib/env`).
@@ -114,6 +117,9 @@ Skips the card-OCR checks if `/tmp/test_id_card.png` is absent. Requires the env
 | `POST /api/projects` | Submit this week's project (one per week) |
 | `POST /api/projects/:id/vote` | Toggle upvote (auth, not own, cycle active) |
 | `GET/POST /api/projects/:id/comments` | Feedback thread |
+| `GET /api/projects/:id/feedback?cycle=<id>` | Private weekly feedback (owner/admin only; existence-safe 404 otherwise) |
+| `POST /api/admin/projects/:id/feedback/retry?cycle=<id>` | Directorate-only feedback regeneration |
+| `POST /api/admin/achievements/backfill` | Directorate-only historical achievement evaluation |
 | `POST /api/media` | Upload screenshot/avatar (validated, size-capped) |
 | `GET /api/winner-card/:cycleId` | Render winner PNG |
 | `POST /api/cron/rollover` | Weekly rollover (`Authorization: Bearer CRON_SECRET`) |
@@ -133,7 +139,7 @@ This repo is **public** and must stay key-free — including git history. Canoni
 
 ## Privacy
 
-Card photos live in memory only for the duration of verification and are never written to disk or the database. Only the extracted name and matric number are stored. Votes are tied to verified students; feedback is department-visible. AI explainer/judging calls send only project text (title, tagline, description, tech stack) to Google Gemini — never ID-card images, builder identity, vote counts, or links.
+Card photos live in memory only for the duration of verification and are never written to disk or the database. Only the extracted name and matric number are stored. Votes are tied to verified students; feedback is department-visible. AI explainer/judging/feedback calls send only project text (title, tagline, description, tech stack) to Google Gemini — never ID-card images, builder identity, vote counts, or links. Weekly feedback reports are private to the project owner and directorate admins and never appear in public pages, metadata, or Open Graph images. Achievement awards are derived solely from database records (approvals, cycles, Featured Picks, comments by others) — AI never decides them.
 
 ## License
 
