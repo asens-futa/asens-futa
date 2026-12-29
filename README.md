@@ -13,6 +13,10 @@ It brings together the chapter overview, technical tracks, events, executive cou
 * **Achievements & Weekly Feedback:** Builders earn milestone badges on their profiles and receive private weekly feedback on their submitted projects.
 * **Moderation:** New project submissions are reviewed and approved by the chapter admin before appearing on the public Launchpad.
 
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and scripts. Architecture notes are in [docs/architecture.md](docs/architecture.md).
+
 ## License
 
 [MIT](LICENSE)
